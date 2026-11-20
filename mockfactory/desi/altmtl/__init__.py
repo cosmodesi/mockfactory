@@ -36,7 +36,8 @@ from .utils import get_universe_dir
 from .compat import patch_write_mtl, numpy_converts_size_one_arrays
 from .tiletracker import make_tile_tracker, read_tile_tracker, get_actions, get_tile_tracker_fn
 from .ledger import make_initial_ledgers, initialize_realization, get_ledger_dir, get_healpixels
-from .assignment import FiberMap, do_fiber_assignment, make_fiber_map
+from .assignment import (FiberMap, do_fiber_assignment, make_fiber_map, merge_alt_assignments, read_merged_alt_assignments,
+                         get_merged_alt_assignments_fn)
 from .loop import (run_altmtl, run_realization, update_ledgers, reprocess_ledgers, group_actions,
                    update_batch, read_zcats)
 from .state import LedgerState

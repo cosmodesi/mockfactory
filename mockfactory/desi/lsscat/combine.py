@@ -19,7 +19,8 @@ from pathlib import Path
 
 import numpy as np
 
-from ..altmtl.assignment import get_alt_fiberassign_fn, get_fa_dir
+from ..altmtl.assignment import (get_alt_fiberassign_fn, get_fa_dir, find_alt_assignments, get_merged_alt_assignments_fn,
+                                 read_merged_alt_assignments)
 from ..altmtl.tiletracker import read_tile_tracker
 from astropy.table import Table, vstack
 
@@ -50,7 +51,17 @@ def read_assignments(altmtl_dir, tileids, fadates=None, survey='main', obscon='d
         Observing conditions, which names the tile tracker the dates are read from.
     numproc : int, default=1
         Number of processes to read with.
+
+    The merged assignments of the realization (:func:`~mockfactory.desi.altmtl.assignment.merge_alt_assignments`) are read
+    where they exist, the per-tile files otherwise: the same table either way.
     """
+    merged_fn = get_merged_alt_assignments_fn(altmtl_dir, survey=survey, obscon=obscon)
+    if merged_fn.is_file():
+        merged = read_merged_alt_assignments(merged_fn, tileids)
+        merged = merged[merged['TARGETID'] >= 0]
+        toret = Table({name: merged[name] for name in ['TARGETID', 'LOCATION', 'TILEID', 'PRIORITY', 'SUBPRIORITY']}, copy=False)
+        logger.info('combined {:d} assignments over {:d} tiles, from {}'.format(len(toret), len(tileids), merged_fn))
+        return toret
     if fadates is None:
         # Located rather than computed: the directory is named after the date fiberassign ran
         # for that tile, which is not the date of the action that asked for it.
@@ -71,15 +82,7 @@ def read_assignments(altmtl_dir, tileids, fadates=None, survey='main', obscon='d
 
 def _find_assignments(altmtl_dir, survey='main'):
     """Return, per tile, the assignment written for it, wherever its date put it."""
-    import glob
-    import re
-    toret = {}
-    for fn in (Path(altmtl_dir) / 'fa' / survey.upper()).glob('*/fba-*.fits'):
-        match = re.search(r'fba-(\d+)\.fits$', Path(fn).name)
-        if match:
-            toret[int(match.group(1))] = fn
-    logger.info('found {:d} assignments under {}'.format(len(toret), altmtl_dir))
-    return toret
+    return find_alt_assignments(altmtl_dir, survey=survey)
 
 
 def _read_assignment_one_tile(fn):

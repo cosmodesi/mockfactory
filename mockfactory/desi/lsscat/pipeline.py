@@ -46,6 +46,82 @@ SUBSAMPLE = {('LRG', 'DA2'): (0.99, None), ('ELG', 'DA2'): ([0.91, 0.7], 1.5),
 _context = {}
 
 
+def _write_h5_value(group, key, value):
+    """
+    Write ``value`` as ``key`` of the :mod:`h5py` group ``group``, with its type in the ``kind`` attribute, for
+    :func:`_read_h5_value`: None, bool, int, float, str, Path, array, Table, and dict (string keys), tuple and list of those.
+    """
+    from astropy.table import Table
+    from ..tables import write_h5_table
+    if value is None:
+        group.create_group(key).attrs['kind'] = 'none'
+    elif isinstance(value, Table):
+        subgroup = group.create_group(key)
+        write_h5_table(subgroup, value)
+        subgroup.attrs['kind'] = 'table'
+    elif isinstance(value, dict):
+        subgroup = group.create_group(key)
+        subgroup.attrs['kind'], subgroup.attrs['keys'] = 'dict', list(value)
+        for name, item in value.items(): _write_h5_value(subgroup, name, item)
+    elif isinstance(value, (tuple, list)):
+        subgroup = group.create_group(key)
+        subgroup.attrs['kind'], subgroup.attrs['length'] = type(value).__name__, len(value)
+        for index, item in enumerate(value): _write_h5_value(subgroup, str(index), item)
+    elif isinstance(value, (bool, int, float, str, Path)):
+        kind = 'path' if isinstance(value, Path) else type(value).__name__
+        group.create_dataset(key, data=str(value) if kind == 'path' else value).attrs['kind'] = kind
+    else:
+        value = np.asarray(value)
+        if value.dtype.kind == 'U':
+            dataset = group.create_dataset(key, data=np.char.encode(value, 'utf-8'))
+            dataset.attrs['unicode'] = True
+        else:
+            dataset = group.create_dataset(key, data=value)
+        dataset.attrs['kind'] = 'array'
+
+
+def _read_h5_value(item):
+    """Return the value :func:`_write_h5_value` wrote to the :mod:`h5py` group or dataset ``item``."""
+    from ..tables import read_h5_table
+    kind = item.attrs['kind']
+
+    def as_str(value):
+        return value.decode() if isinstance(value, bytes) else str(value)
+
+    if kind == 'none': return None
+    if kind == 'table': return read_h5_table(item)
+    if kind == 'dict': return {as_str(name): _read_h5_value(item[as_str(name)]) for name in item.attrs['keys']}
+    if kind in ('tuple', 'list'):
+        values = [_read_h5_value(item[str(index)]) for index in range(int(item.attrs['length']))]
+        return tuple(values) if kind == 'tuple' else values
+    if kind == 'array':
+        value = item[...]
+        return np.char.decode(value, 'utf-8') if item.attrs.get('unicode', False) else value
+    value = item[()]
+    if kind == 'str': return as_str(value)
+    if kind == 'path': return Path(as_str(value))
+    return {'bool': bool, 'int': int, 'float': float}[kind](value)
+
+
+def write_context(fn, context):
+    """Write the context dict of the deferred randoms (:func:`run_tracer` ``defer_randoms``) to the HDF5 file ``fn``, atomically."""
+    import h5py
+    fn = Path(fn)
+    fn.parent.mkdir(parents=True, exist_ok=True)
+    tmp_fn = '{}.{:d}.tmp'.format(fn, os.getpid())
+    with h5py.File(tmp_fn, 'w') as file:
+        for key, value in context.items(): _write_h5_value(file, key, value)
+        file.attrs['keys'] = list(context)
+    os.replace(tmp_fn, fn)
+
+
+def read_context(fn):
+    """Return the context dict :func:`write_context` wrote to ``fn``."""
+    import h5py
+    with h5py.File(fn, 'r') as file:
+        return {key.decode() if isinstance(key, bytes) else str(key): _read_h5_value(file[key]) for key in file.attrs['keys']}
+
+
 def read_hpmaps(hpmap_dir, tracer, nside=256):
     """
     Return the northern and southern observing condition maps used for the map veto of ``tracer``.
@@ -242,11 +318,8 @@ def run_deferred_randoms(contexts, read_rows, indices=None, numproc=1):
     numproc : int, default=1
         Mocks made at a time.
     """
-    import pickle
     from .combine import select_dupran_randoms
-    loaded = []
-    for context_fn in contexts:
-        with open(context_fn, 'rb') as file: loaded.append(pickle.load(file))
+    loaded = [read_context(context_fn) for context_fn in contexts]
     if indices is None: indices = range(1, loaded[0]['nrandoms'])
     for i in indices:
         logger.info('--- random {:d} of {:d} mocks ---'.format(i, len(loaded)))
@@ -400,7 +473,7 @@ def run_tracer(data, randoms, assignments, tracer, notqso=False, targets=None,
         Whether to write each random catalog whole (``{name}_{i}_clustering.ran.h5``) besides its two galactic caps, which hold
         the same rows; without it, only the caps: half the random catalogs written, which were most of the cost of a random.
     defer_randoms : str, Path, default=None
-        With full randoms (the survey's dupran catalogs, ``full_randoms``), a file to save what the randoms but the first need of this
+        With full randoms (the survey's dupran catalogs, ``full_randoms``), an HDF5 file (:func:`write_context`) to save what the randoms but the first need of this
         mock (the clustering data, the n(z) weights of each cap, the locations it gave a higher priority...) instead of making them:
         :func:`run_deferred_randoms` then makes them for many mocks at once, each random catalog of the survey read once for all.
         The data catalogs and the first random are made and written as without it.
@@ -487,7 +560,6 @@ def run_tracer(data, randoms, assignments, tracer, notqso=False, targets=None,
         if not full_randoms:
             raise ValueError('defer_randoms needs the dupran randoms (full_randoms)')
         import inspect
-        import pickle
         from .combine import dupran_bad_tilelocid
         array, split, writes = _finish_random(0, first)
         del first, array, split
@@ -499,11 +571,7 @@ def run_tracer(data, randoms, assignments, tracer, notqso=False, targets=None,
         taken = ['RA', 'DEC', 'PHOTSYS', 'TARGETID', 'WEIGHT'] + list(inspect.signature(make_clustering_randoms).parameters['columns'].default)
         context.update(clustering=clustering[[name for name in clustering.colnames if name in taken]], nrandoms=len(randoms),
                        bad_tilelocid=dupran_bad_tilelocid(assignments, maxp))
-        defer_randoms = Path(defer_randoms)
-        defer_randoms.parent.mkdir(parents=True, exist_ok=True)
-        tmp_fn = '{}.{:d}.tmp'.format(defer_randoms, os.getpid())
-        with open(tmp_fn, 'wb') as file: pickle.dump(context, file, protocol=pickle.HIGHEST_PROTOCOL)
-        os.replace(tmp_fn, defer_randoms)
+        write_context(defer_randoms, context)
         if output_dir is not None:
             writes.append((Path(output_dir) / '{}_clustering.dat.h5'.format(name), out_data['ALL']))
             writes += [(Path(output_dir) / '{}_{}_clustering.dat.h5'.format(name, cap), out_data[cap]) for cap in caps]
@@ -669,3 +737,41 @@ def write_catalogs(writes, numproc=1):
         Catalogs written at a time.
     """
     fork_map(lambda write: write_catalog(write[1], write[0]), writes, numproc=numproc)
+
+
+#: The columns of slim clustering randoms (:func:`slim_randoms`), those the LSS mock pipeline writes (DA2/mocks/AbacusHF_DR2v2, Holi):
+#: the others are recovered at read time (clustering_statistics.tools.expand_randoms), RA, DEC, NTILE and PHOTSYS from the parent
+#: randoms by TARGETID (data-dr2-v2: loa-v1 dark_{i}_full_noveto, which the dupran randoms come from), Z and the data weights from
+#: the data catalog by TARGETID_DATA.
+SLIM_RANDOM_COLUMNS = ('TARGETID', 'TARGETID_DATA', 'WEIGHT', 'NX')
+
+
+def slim_randoms(fns, columns=SLIM_RANDOM_COLUMNS, numproc=1):
+    """
+    Rewrite the clustering random catalogs ``fns`` with ``columns`` only (:func:`write_catalog`: next to the file, then renamed),
+    ``numproc`` at a time. To run once the catalogs are final: the imaging weights (:func:`write_weights`) read RA, DEC, PHOTSYS and
+    WEIGHT_SYS of the randoms. A catalog already slim is left alone; one flagged half-updated (:data:`UPDATING_ATTR`) raises.
+
+    Returns
+    -------
+    nslimmed : int
+        Number of catalogs rewritten.
+    """
+    import h5py
+    from astropy.table import Table
+
+    def slim(fn):
+        with h5py.File(fn, 'r') as file:
+            group = file['LSS']
+            if UPDATING_ATTR in group.attrs:
+                raise ValueError('{} was left half-updated by write_weights: make it again'.format(fn))
+            if set(group) == set(columns):
+                return 0
+            missing = [name for name in columns if name not in group]
+            if missing:
+                raise ValueError('{} has no {}'.format(fn, missing))
+            table = Table({name: group[name][...] for name in columns}, copy=False)
+        write_catalog(table, fn)
+        return 1
+
+    return sum(fork_map(slim, [str(fn) for fn in fns], numproc=numproc))

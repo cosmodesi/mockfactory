@@ -118,6 +118,18 @@ from 2025 on.
 A realization lands in `<altmtl_dir>/Univ<nnn>/fa/<SURVEY>/<rundate>/fba-<ts>.fits`, one
 directory per fiberassign run date, plus the tile tracker recording what was done.
 
+Those files are 22 GB for a dark realization, most of it the potential assignments of each tile
+(`FAVAIL`), computed apart. `merge_alt_assignments` puts what the later stages read of them into
+one HDF5 table, `fa/<SURVEY>/assignments-<OBSCON>.h5`: every location of every tile (`TILEID`,
+`LOCATION`, `FIBER`, `TARGETID`) and the priorities the assignment saw, ~0.46 GB. The catalogs
+(`read_assignments`) and the bitweights read it when it exists. With
+`run_realization(..., assignments='memory')` no per-tile file is written at all: each tile is
+assigned by fiberassign's own steps up to the assignment, its rows kept by an `AssignmentStore`
+(appended to an in-progress file so that an interrupted replay resumes) and written as that same
+table once the last action is done. Nothing is pickled or saved as numpy files: the fiber maps
+are rebuilt from the assignments, the redshift cache and the random contexts of the catalogs are
+HDF5.
+
 ### 4. Potential assignments
 
 `compute_potential_assignments` asks a different question, and does not depend on the ledgers

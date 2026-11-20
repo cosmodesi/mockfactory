@@ -20,7 +20,7 @@ import numpy as np
 
 from . import utils
 from ...utils import fork_map
-from .assignment import do_fiber_assignment
+from .assignment import do_fiber_assignment, AssignmentStore
 from .reprocess import reprocess_state
 from .ledger import get_ledger_dir
 from .tiletracker import SUPPORTED_ACTIONTYPES, get_actions, mark_actions_done, read_tile_tracker
@@ -356,9 +356,10 @@ _batch_options = {}
 
 
 def _assign_one(tileid):
-    """Carry out the fiber assignment of one tile, in a worker of a batch."""
-    do_fiber_assignment(_batch_options['altmtl_dir'], tileid, **_batch_options['kwargs'])
-    return tileid
+    """Carry out the fiber assignment of one tile, in a worker of a batch: the tile, and its assignment if kept in memory."""
+    kwargs = _batch_options['kwargs']
+    result = do_fiber_assignment(_batch_options['altmtl_dir'], tileid, **kwargs)
+    return tileid, (result[1] if kwargs.get('return_assignment', False) else None)
 
 
 #: Directory where the real redshift catalog of each tile is kept once read (make_zcat: ten petal files, half the cost of an update, the
@@ -369,23 +370,27 @@ ZCAT_CACHE_DIR = None
 def _read_zcat(action):
     """Read the real redshift catalog of one tile (from ZCAT_CACHE_DIR if there). Read-only, so it parallelises freely."""
     import hashlib
+    import h5py
     from astropy.table import Table
     from desitarget.mtl import make_zcat
+    from ..tables import write_h5_table, read_h5_table
 
     options = _batch_options
     fn = None
     if ZCAT_CACHE_DIR is not None:
         names = getattr(action, 'colnames', None) or action.dtype.names
         key = repr((str(options['zcat_dir']), options['obscon'].upper(), options['survey'], [(name, str(action[name])) for name in names]))
-        fn = Path(ZCAT_CACHE_DIR) / '{:06d}-{}.npy'.format(int(action['TILEID']), hashlib.md5(key.encode()).hexdigest()[:16])
+        fn = Path(ZCAT_CACHE_DIR) / '{:06d}-{}.h5'.format(int(action['TILEID']), hashlib.md5(key.encode()).hexdigest()[:16])
         if fn.exists():
-            return int(action['TILEID']), Table(np.load(fn))
+            with h5py.File(fn, 'r') as file:
+                return int(action['TILEID']), read_h5_table(file)
     zcat = _to_big_endian(Table(make_zcat(options['zcat_dir'], [action], options['obscon'].upper(),
                                           options['survey'])))
     if fn is not None:
         fn.parent.mkdir(parents=True, exist_ok=True)
-        tmp_fn = '{}.{:d}.tmp.npy'.format(fn, os.getpid())
-        np.save(tmp_fn, np.asarray(zcat))
+        tmp_fn = '{}.{:d}.tmp'.format(fn, os.getpid())
+        with h5py.File(tmp_fn, 'w') as file:
+            write_h5_table(file, zcat)
         os.replace(tmp_fn, fn)
     return int(action['TILEID']), zcat
 
@@ -508,7 +513,7 @@ def warm_hardware(tileids, fiberassign_dir=None):
 def run_realization(altmtl_dir, survey='main', obscon='dark', zcat_dir=None, numobs_from_ledger=True,
                     overwrite=False, fiberassign_dir=None, fiberassign_input_dir=None, nactions=None,
                     numproc=1, state=None, scratch_dir=None, tmp_dir=None, load_targets='file',
-                    zfix=None, tile_subpriority=None):
+                    zfix=None, tile_subpriority=None, assignments='file'):
     """
     Replay the survey for one realization, carrying out every action not yet done.
 
@@ -571,6 +576,14 @@ def run_realization(altmtl_dir, survey='main', obscon='dark', zcat_dir=None, num
         :func:`mockfactory.desi.altmtl.assignment.set_tile_subpriority`. ``None`` keeps those
         of the state, as the main survey does.
 
+    assignments : str, default='file'
+        Where the alternative assignments go. ``'file'``: fiberassign's ``fba-<tileid>.fits`` per tile, read back for each
+        fiber map (and merged afterwards by :func:`mockfactory.desi.altmtl.assignment.merge_alt_assignments`). ``'memory'``:
+        nothing per tile, the assignment of each tile kept by an
+        :class:`~mockfactory.desi.altmtl.assignment.AssignmentStore` (appended to an in-progress file as the tiles are assigned,
+        so that an interrupted replay resumes) and written, once no action is left, as the merged file the per-tile files would
+        merge into.
+
     Returns
     -------
     nactions : int
@@ -609,9 +622,13 @@ def run_realization(altmtl_dir, survey='main', obscon='dark', zcat_dir=None, num
         logger.warning('OMP_NUM_THREADS is {}, not 1; with {:d} processes fiberassign will '
                        'oversubscribe the node and run slower than sequentially.'.format(
                            os.environ.get('OMP_NUM_THREADS', 'unset'), numproc))
+    if assignments not in ('file', 'memory'):
+        raise ValueError("assignments must be 'file' or 'memory', not {!r}".format(assignments))
+    store = AssignmentStore(altmtl_dir, survey=survey, obscon=obscon) if assignments == 'memory' else None
     kwargs = dict(survey=survey, obscon=obscon, overwrite=overwrite, fiberassign_dir=fiberassign_dir,
                   fiberassign_input_dir=fiberassign_input_dir, state=state, tmp_dir=tmp_dir,
-                  load_targets=load_targets, tile_subpriority=tile_subpriority)
+                  load_targets=load_targets, tile_subpriority=tile_subpriority, store=store,
+                  in_memory=store is not None, return_assignment=store is not None)
     idone = 0
     for run in group_actions(actions):
         if run[0]['ACTIONTYPE'] == 'update' and len(run) > 1 and state is not None:
@@ -619,7 +636,7 @@ def run_realization(altmtl_dir, survey='main', obscon='dark', zcat_dir=None, num
             start = time.time()
             fiber_maps = {int(action['TILEID']):
                           do_fiber_assignment(altmtl_dir, int(action['TILEID']),
-                                              **dict(kwargs, overwrite=False))
+                                              **dict(kwargs, overwrite=False, return_assignment=False))
                           for action in run}
             nupdated = update_batch(altmtl_dir, run, fiber_maps, state, survey=survey,
                                     obscon=obscon, zcat_dir=zcat_dir,
@@ -644,7 +661,9 @@ def run_realization(altmtl_dir, survey='main', obscon='dark', zcat_dir=None, num
                 state.build_index()
             _batch_options.update(altmtl_dir=altmtl_dir, kwargs=kwargs)
             # Forked workers inherit the focal planes just loaded; spawned ones would not.
-            fork_map(_assign_one, tileids, numproc=numproc)
+            results = fork_map(_assign_one, tileids, numproc=numproc)
+            if store is not None:
+                store.add([table for _, table in results])
             mark_actions_done(altmtl_dir, run, survey=survey, obscon=obscon)
             idone += len(run)
             logger.info('Actions {:d}/{:d} done: fa on {:d} tiles ({:d} run date(s)) in {:.1f} s.'.format(
@@ -654,10 +673,12 @@ def run_realization(altmtl_dir, survey='main', obscon='dark', zcat_dir=None, num
         for action in run:
             tileid = int(action['TILEID'])
             if action['ACTIONTYPE'] == 'fa':
-                do_fiber_assignment(altmtl_dir, tileid, **kwargs)
+                result = do_fiber_assignment(altmtl_dir, tileid, **kwargs)
+                if store is not None:
+                    store.add([result[1]])
             else:
-                # The map was written by the fa action of this tile, and rebuilt if missing.
-                fiber_map = do_fiber_assignment(altmtl_dir, tileid, **dict(kwargs, overwrite=False))
+                # The map of the assignment the fa action of this tile made (its file, or the store).
+                fiber_map = do_fiber_assignment(altmtl_dir, tileid, **dict(kwargs, overwrite=False, return_assignment=False))
                 if action['ACTIONTYPE'] == 'update':
                     nz = update_ledgers(altmtl_dir, action, fiber_map, survey=survey, obscon=obscon,
                                         zcat_dir=zcat_dir, numobs_from_ledger=numobs_from_ledger,
@@ -673,6 +694,8 @@ def run_realization(altmtl_dir, survey='main', obscon='dark', zcat_dir=None, num
             idone += 1
             logger.info('Action {:d}/{:d} done: {} on tile {:d} at {}.'.format(
                 idone, len(actions), action['ACTIONTYPE'], tileid, action['ACTIONTIME']))
+    if store is not None and not len(get_actions(read_tile_tracker(altmtl_dir, survey=survey, obscon=obscon), done=False)):
+        store.finalize()
     return len(actions)
 
 

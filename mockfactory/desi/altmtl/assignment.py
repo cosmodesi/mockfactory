@@ -19,6 +19,7 @@ import hashlib
 import logging
 
 import numpy as np
+from astropy.table import Table
 
 from . import utils
 
@@ -336,64 +337,6 @@ class FiberMap(object):
                              'e.g. {}'.format(mask.sum(), targetid.size, name, targetid[mask][:5]))
         return dest[index]
 
-    def write(self, fn):
-        """
-        Save to ``fn``, as a structured array with ``REAL_TARGETID`` and ``ALT_TARGETID`` columns (numpy ``.npy``),
-        creating the parent directory if needed.
-
-        Parameters
-        ----------
-        fn : str, Path
-            Output file name.
-
-        Returns
-        -------
-        fn : str, Path
-            The file name, as given.
-        """
-        utils.mkdir(Path(fn).parent)
-        array = np.empty(len(self), dtype=[('REAL_TARGETID', 'i8'), ('ALT_TARGETID', 'i8')])
-        array['REAL_TARGETID'], array['ALT_TARGETID'] = self.real_targetid, self.alt_targetid
-        np.save(fn, array)
-        return fn
-
-    @classmethod
-    def read(cls, fn):
-        """
-        Load from ``fn``, as written by :meth:`write`.
-
-        Parameters
-        ----------
-        fn : str, Path
-            File name.
-
-        Returns
-        -------
-        fiber_map : FiberMap
-        """
-        array = np.load(fn)
-        return cls(array['REAL_TARGETID'], array['ALT_TARGETID'])
-
-
-def get_fiber_map_fn(fa_dir, tileid):
-    """
-    Return the path of the fiber map of ``tileid``, ``famap-<tileid>.npy`` in ``fa_dir``.
-
-    Parameters
-    ----------
-    fa_dir : str, Path
-        Directory of the alternative assignment, see :func:`get_fa_dir`.
-
-    tileid : int
-        Tile identifier.
-
-    Returns
-    -------
-    fn : Path
-        Path of the fiber map.
-    """
-    return Path(fa_dir) / 'famap-{}.npy'.format(utils.tile_string(tileid))
-
 
 def get_alt_fiberassign_fn(fa_dir, tileid):
     """
@@ -437,6 +380,314 @@ def get_fa_dir(altmtl_dir, fadate, survey='main'):
         Directory of the alternative assignment.
     """
     return Path(altmtl_dir) / 'fa' / survey.upper() / fadate
+
+
+#: Columns of the merged assignment file (:func:`merge_alt_assignments`): every row of each tile's FASSIGN table (TILEID, LOCATION,
+#: FIBER, TARGETID, negative at a location with no target), and the PRIORITY and SUBPRIORITY its FTARGETS table gives the target (the
+#: join_left fill, NULL and nan, for a sky or standard target, or none). What lsscat (read_assignments), the fiber map and the
+#: bitweights read of an assignment.
+MERGED_ASSIGNMENT_COLUMNS = ('TILEID', 'LOCATION', 'FIBER', 'TARGETID', 'PRIORITY', 'SUBPRIORITY')
+#: HDF5 group of the merged assignment file.
+MERGED_ASSIGNMENT_GROUP = 'FASSIGN'
+#: Compression of the merged assignment file (hdf5plugin.Blosc arguments; None, none): blosc zstd level 1 with byte shuffle, as the
+#: potential assignments, in chunks of 1 << 20 rows.
+MERGED_ASSIGNMENT_COMPRESSION = dict(cname='zstd', clevel=1, shuffle=1)
+
+
+def get_merged_alt_assignments_fn(altmtl_dir, survey='main', obscon='dark'):
+    """Return the path of the merged alternative assignments of a realization, ``<altmtl_dir>/fa/<SURVEY>/assignments-<OBSCON>.h5``."""
+    return Path(altmtl_dir) / 'fa' / survey.upper() / 'assignments-{}.h5'.format(obscon.upper())
+
+
+def find_alt_assignments(altmtl_dir, survey='main'):
+    """Return, per tile, the alternative assignment file ``fba-<tileid>.fits`` written for it, wherever its date put it."""
+    import re
+    toret = {}
+    for fn in (Path(altmtl_dir) / 'fa' / survey.upper()).glob('*/fba-*.fits'):
+        match = re.search(r'fba-(\d+)\.fits$', fn.name)
+        if match:
+            toret[int(match.group(1))] = fn
+    logger.info('found {:d} assignments under {}'.format(len(toret), altmtl_dir))
+    return toret
+
+
+def read_alt_assignment_table(fn):
+    """
+    Return the alternative assignment file ``fn`` of a tile as a table of :data:`MERGED_ASSIGNMENT_COLUMNS`: every FASSIGN row,
+    TILEID from the file name, PRIORITY and SUBPRIORITY joined from FTARGETS.
+    """
+    import re
+    import fitsio
+    from ..tables import as_table, set_column, join_left
+    tileid = int(re.search(r'fba-(\d+)\.fits$', Path(fn).name).group(1))
+    with fitsio.FITS(str(fn)) as fits:
+        assigned = fits['FASSIGN'].read(columns=['TARGETID', 'LOCATION', 'FIBER'])
+        targets = fits['FTARGETS'].read(columns=['TARGETID', 'PRIORITY', 'SUBPRIORITY'])
+    table = as_table(assigned)
+    set_column(table, 'TILEID', tileid, dtype='i8')
+    table = join_left(table, targets, 'TARGETID')
+    return Table({name: np.asarray(table[name]).astype(MERGED_ASSIGNMENT_DTYPES[name], copy=False) for name in MERGED_ASSIGNMENT_COLUMNS},
+                 copy=False)
+
+
+def _merged_dataset_options(column):
+    """The h5py create_dataset options of a column of the merged assignment file: compressed (:data:`MERGED_ASSIGNMENT_COMPRESSION`)."""
+    if MERGED_ASSIGNMENT_COMPRESSION is None or not len(column):
+        return {}
+    import hdf5plugin
+    return dict(chunks=(min(len(column), 1 << 20),) + column.shape[1:], **hdf5plugin.Blosc(**MERGED_ASSIGNMENT_COMPRESSION))
+
+
+def read_merged_alt_assignments(fn, tileids=None):
+    """
+    Return the merged alternative assignments ``fn`` (:func:`merge_alt_assignments`), those of ``tileids`` only if given, in the order
+    of ``tileids`` (each tile's rows in its FASSIGN order), as :func:`mockfactory.desi.lsscat.read_assignments` stacks the tiles.
+
+    Raises
+    ------
+    ValueError
+        If a tile of ``tileids`` is not in the file.
+    """
+    import h5py
+    import hdf5plugin  # noqa: F401  blosc
+    from ..tables import read_h5_table, match
+    with h5py.File(str(fn), 'r') as file:
+        table = read_h5_table(file[MERGED_ASSIGNMENT_GROUP])
+    if tileids is None:
+        return table
+    tileids = np.asarray(tileids, dtype='i8')
+    missing = tileids[~np.isin(tileids, table['TILEID'])]
+    if missing.size:
+        raise ValueError('no assignment in {} for tiles {}{}'.format(
+            fn, missing[:10].tolist(), ' and {:d} more'.format(missing.size - 10) if missing.size > 10 else ''))
+    position = match(table['TILEID'].value, tileids)  # the rank of each row's tile in tileids, -1 if not asked for
+    rows = np.flatnonzero(position >= 0)
+    rows = rows[np.argsort(position[rows], kind='stable')]
+    return table[rows]
+
+
+def write_merged_alt_assignments(fn, table):
+    """
+    Write ``table`` (:data:`MERGED_ASSIGNMENT_COLUMNS`, the tiles in increasing TILEID, each contiguous) as the merged assignments
+    ``fn``: to a temporary name, read back and compared, then moved into place.
+    """
+    import h5py
+    from ..tables import write_h5_table
+    fn = Path(fn)
+    fn.parent.mkdir(parents=True, exist_ok=True)
+    tmp_fn = fn.with_name('{}.tmp{:d}'.format(fn.name, os.getpid()))
+    with h5py.File(tmp_fn, 'w') as file:
+        group = file.create_group(MERGED_ASSIGNMENT_GROUP)
+        write_h5_table(group, Table({name: table[name] for name in MERGED_ASSIGNMENT_COLUMNS}, copy=False),
+                       dataset_options=_merged_dataset_options)
+        group.attrs['ntiles'] = len(np.unique(table['TILEID']))
+    back = read_merged_alt_assignments(tmp_fn)
+    for name in MERGED_ASSIGNMENT_COLUMNS:
+        if back[name].dtype != table[name].dtype or not np.array_equal(back[name], table[name], equal_nan=table[name].dtype.kind == 'f'):
+            os.remove(tmp_fn)
+            raise ValueError('merged assignments {}: column {} read back differs'.format(tmp_fn, name))
+    os.replace(tmp_fn, fn)
+    return fn
+
+
+#: The dtypes of :data:`MERGED_ASSIGNMENT_COLUMNS`, native byte order: those of the FITS columns, whatever order fitsio gives them in.
+MERGED_ASSIGNMENT_DTYPES = {'TILEID': 'i8', 'LOCATION': 'i4', 'FIBER': 'i4', 'TARGETID': 'i8', 'PRIORITY': 'i4', 'SUBPRIORITY': 'f8'}
+
+
+def make_alt_assignment_table(asgn, tileid):
+    """
+    Return the assignment of tile ``tileid`` in the fiberassign ``Assignment`` ``asgn`` as the rows the per-tile file would give
+    (:func:`read_alt_assignment_table`), built as fiberassign's ``write_assignment_fits_tile`` builds its FASSIGN and FTARGETS
+    tables: a row per location of the focal plane, in its order; the target assigned there, or ``-(10000 * tileid + location)``;
+    the location's fiber, those without one numbered from 5000 in location order; the assigned target's PRIORITY and SUBPRIORITY,
+    NULL and nan where none (the join_left fill).
+    """
+    from ..tables import NULL
+    hw, tgs = asgn.hardware(), asgn.targets()
+    locations = np.array(hw.locations)
+    tdata = asgn.tile_location_target(tileid)
+    targetid = np.array([tdata[loc] if loc in tdata else -(tileid * 10000 + loc) for loc in locations], dtype='i8')
+    fibers = dict(hw.loc_fiber)
+    fibers.update({loc: 5000 + index for index, loc in enumerate(sorted(loc for loc, fiber in fibers.items() if fiber < 0))})
+    assigned = targetid >= 0
+    priority, subpriority = np.full(locations.size, NULL, dtype='i4'), np.full(locations.size, np.nan, dtype='f8')
+    _, priority[assigned], subpriority[assigned] = tgs.get_type_priority_subpriority(targetid[assigned])
+    columns = {'TILEID': np.full(locations.size, tileid), 'LOCATION': locations, 'FIBER': np.array([fibers[loc] for loc in locations]),
+               'TARGETID': targetid, 'PRIORITY': priority, 'SUBPRIORITY': subpriority}
+    return Table({name: np.asarray(columns[name]).astype(MERGED_ASSIGNMENT_DTYPES[name]) for name in MERGED_ASSIGNMENT_COLUMNS}, copy=False)
+
+
+def _run_assign_in_memory(args, tileid):
+    """
+    fiberassign's ``run_assign_full``, the same steps in the same order, up to the assignment itself: the assignment of ``tileid``
+    is returned (:func:`make_alt_assignment_table`) instead of written to ``fba-<tileid>.fits``.
+    """
+    from fiberassign.scripts.assign import run_assign_init
+    from fiberassign.targets import targets_in_tiles, TargetsAvailable, LocationsAvailable
+    from fiberassign.assign import Assignment, run
+    from fiberassign.stucksky import stuck_on_sky, stuck_on_sky_from_fafns
+    if getattr(args, 'fba_use_fabs', None) is not None:
+        os.environ['FIBERASSIGN_USE_FABS'] = str(args.fba_use_fabs)
+    hw, tiles, tgs, tagalong = run_assign_init(args, plate_radec=True)
+    tile_targetids, tile_x, tile_y, tile_xy_cs5 = targets_in_tiles(hw, tgs, tiles, tagalong)
+    tgsavail = TargetsAvailable(hw, tiles, tile_targetids, tile_x, tile_y)
+    del tile_targetids, tile_x, tile_y
+    favail = LocationsAvailable(tgsavail)
+    if getattr(args, 'fafns_for_stucksky', None) is not None:
+        stucksky = stuck_on_sky_from_fafns(args.fafns_for_stucksky)
+    else:
+        stucksky = stuck_on_sky(hw, tiles, args.lookup_sky_source, rundate=getattr(args, 'rundate', None))
+    if stucksky is None:
+        stucksky = {}
+    asgn = Assignment(tgs, tgsavail, favail, stucksky)
+    run(asgn, args.standards_per_petal, args.sky_per_petal, args.sky_per_slitblock,
+        redistribute=(not args.no_redistribute), use_zero_obsremain=(not args.no_zero_obsremain))
+    return make_alt_assignment_table(asgn, tileid)
+
+
+class AssignmentStore(object):
+    """
+    The alternative assignments of a realization kept by the replay instead of per-tile files (``run_realization``
+    ``assignments='memory'``): appended, tile after tile, to ``assignments-<OBSCON>.inprogress.h5`` next to where the merged file
+    goes, the number of committed rows in its 'nrows' attribute (rows past it, from an interrupted append, are dropped on reopening),
+    and the FIBER and TARGETID of each tile kept in memory for its fiber map. :meth:`finalize` writes the merged file
+    (:func:`write_merged_alt_assignments`, the same as :func:`merge_alt_assignments` makes of the files) and removes the other.
+    """
+    def __init__(self, altmtl_dir, survey='main', obscon='dark'):
+        import h5py
+        import hdf5plugin
+        self.fn = get_merged_alt_assignments_fn(altmtl_dir, survey=survey, obscon=obscon)
+        self.inprogress_fn = self.fn.with_name(self.fn.name.replace('.h5', '.inprogress.h5'))
+        self.inprogress_fn.parent.mkdir(parents=True, exist_ok=True)
+        self.tiles = {}
+        options = {} if MERGED_ASSIGNMENT_COMPRESSION is None else dict(hdf5plugin.Blosc(**MERGED_ASSIGNMENT_COMPRESSION))
+        with h5py.File(self.inprogress_fn, 'a') as file:
+            if MERGED_ASSIGNMENT_GROUP not in file:
+                group = file.create_group(MERGED_ASSIGNMENT_GROUP)
+                for name in MERGED_ASSIGNMENT_COLUMNS:
+                    group.create_dataset(name, shape=(0,), maxshape=(None,), dtype=MERGED_ASSIGNMENT_DTYPES[name], chunks=(1 << 16,), **options)
+                group.attrs['nrows'] = 0
+            group = file[MERGED_ASSIGNMENT_GROUP]
+            nrows = int(group.attrs['nrows'])
+            for name in MERGED_ASSIGNMENT_COLUMNS:
+                group[name].resize((nrows,))
+            columns = {name: group[name][...] for name in ['TILEID', 'FIBER', 'TARGETID']}
+        for tileid in np.unique(columns['TILEID']):
+            mask = columns['TILEID'] == tileid
+            self.tiles[int(tileid)] = {'FIBER': columns['FIBER'][mask], 'TARGETID': columns['TARGETID'][mask]}
+        if self.tiles:
+            logger.info('Assignment store {}: {:d} tiles already there.'.format(self.inprogress_fn, len(self.tiles)))
+
+    def __contains__(self, tileid):
+        return int(tileid) in self.tiles
+
+    def get(self, tileid):
+        """The FIBER and TARGETID of every location of tile ``tileid``, what :func:`make_fiber_map` takes of an assignment."""
+        return self.tiles[int(tileid)]
+
+    def add(self, tables):
+        """Append the assignments of tiles (tables of :func:`make_alt_assignment_table`), committed once all are written."""
+        import h5py
+        tables = [table for table in tables if table is not None and int(table['TILEID'][0]) not in self.tiles]
+        if not tables: return
+        columns = {name: np.concatenate([np.asarray(table[name]) for table in tables]).astype(MERGED_ASSIGNMENT_DTYPES[name], copy=False)
+                   for name in MERGED_ASSIGNMENT_COLUMNS}
+        with h5py.File(self.inprogress_fn, 'a') as file:
+            group = file[MERGED_ASSIGNMENT_GROUP]
+            start = int(group.attrs['nrows'])
+            for name in MERGED_ASSIGNMENT_COLUMNS:
+                group[name].resize((start + len(columns[name]),))
+                group[name][start:] = columns[name]
+            file.flush()
+            group.attrs['nrows'] = start + len(columns['TILEID'])
+        for table in tables:
+            self.tiles[int(table['TILEID'][0])] = {'FIBER': np.asarray(table['FIBER']), 'TARGETID': np.asarray(table['TARGETID'])}
+
+    def finalize(self):
+        """Write the merged file, the tiles in increasing TILEID, and remove the in-progress one; return the merged file."""
+        import h5py
+        import hdf5plugin  # noqa: F401  blosc
+        with h5py.File(self.inprogress_fn, 'r') as file:
+            group = file[MERGED_ASSIGNMENT_GROUP]
+            nrows = int(group.attrs['nrows'])
+            table = Table({name: group[name][:nrows] for name in MERGED_ASSIGNMENT_COLUMNS}, copy=False)
+        table = table[np.argsort(table['TILEID'], kind='stable')]
+        write_merged_alt_assignments(self.fn, table)
+        os.remove(self.inprogress_fn)
+        logger.info('Assignments of {:d} tiles ({:d} rows) written to {}.'.format(len(self.tiles), len(table), self.fn))
+        return self.fn
+
+
+def merge_alt_assignments(altmtl_dir, survey='main', obscon='dark', numproc=1, remove=False):
+    """
+    Merge the alternative assignment files ``fba-<tileid>.fits`` of a realization into one HDF5 table of
+    :data:`MERGED_ASSIGNMENT_COLUMNS` (:func:`get_merged_alt_assignments_fn`), the tiles in increasing TILEID: what the later
+    stages read of them, ~0.4 GB a dark realization against 22 GB of per-tile files (most of which, FAVAIL, is the potential
+    assignments, computed apart). Only a finished replay is merged: every action of its tile tracker done, a file for each tile
+    it assigned. The file is written to a temporary name, read back and compared, then moved into place.
+
+    Parameters
+    ----------
+    altmtl_dir : str, Path
+        Directory of the realization (``Univ000``).
+    survey : str, default='main'
+        Survey.
+    obscon : str, default='dark'
+        Observing conditions, which names the file.
+    numproc : int, default=1
+        Processes the per-tile files are read with.
+    remove : bool, default=False
+        Whether to remove the per-tile files once merged (and their date directories, once empty). A merge from a file that
+        exists already (no per-tile file left) is a no-op.
+
+    Returns
+    -------
+    fn : Path
+        The merged file.
+    """
+    from astropy.table import vstack
+    from ...utils import fork_map
+    fn = get_merged_alt_assignments_fn(altmtl_dir, survey=survey, obscon=obscon)
+    found = find_alt_assignments(altmtl_dir, survey=survey)
+    if not found:
+        if fn.is_file():
+            logger.info('No per-tile assignment under {}, {} already merged.'.format(altmtl_dir, fn))
+            return fn
+        raise ValueError('no alternative assignment under {}'.format(altmtl_dir))
+    # only a finished replay: the readers take the merged file over the per-tile ones, which a resumed replay would add to
+    from .tiletracker import read_tile_tracker, get_actions
+    tile_tracker = read_tile_tracker(altmtl_dir, survey=survey, obscon=obscon)
+    pending = get_actions(tile_tracker, done=False)
+    if len(pending):
+        raise ValueError('the replay of {} is not finished ({:d} actions pending): not merging'.format(altmtl_dir, len(pending)))
+    expected = set(int(tileid) for tileid in tile_tracker['TILEID'][tile_tracker['ACTIONTYPE'] == 'fa'])
+    if fn.is_file() and set(found) <= expected:
+        # merged already (checked when written): what is left to do is removing the per-tile files, some of which an interrupted
+        # removal may have removed already
+        merged_tileids = set(np.unique(read_merged_alt_assignments(fn)['TILEID']).tolist())
+        if merged_tileids == expected:
+            logger.info('{} already merged ({:d} tiles).'.format(fn, len(merged_tileids)))
+            if remove: _remove_alt_assignment_files(found)
+            return fn
+    if expected != set(found):
+        raise ValueError('{}: {:d} tiles assigned in the tile tracker without a file, {:d} files of no assignment action'.format(
+            altmtl_dir, len(expected - set(found)), len(set(found) - expected)))
+    tileids = sorted(found)
+    merged = vstack(fork_map(read_alt_assignment_table, [found[tileid] for tileid in tileids], numproc=numproc),
+                    join_type='exact', metadata_conflicts='silent')
+    write_merged_alt_assignments(fn, merged)
+    logger.info('Merged {:d} assignments of {:d} tiles into {}.'.format(len(merged), len(tileids), fn))
+    if remove: _remove_alt_assignment_files(found)
+    return fn
+
+
+def _remove_alt_assignment_files(found):
+    """Remove the per-tile assignment files ``found`` (:func:`find_alt_assignments`), and their date directories once empty."""
+    for tile_fn in found.values():
+        os.remove(tile_fn)
+    for directory in {tile_fn.parent for tile_fn in found.values()}:
+        if not any(directory.iterdir()): directory.rmdir()
+    logger.info('Removed the {:d} per-tile assignment files.'.format(len(found)))
 
 
 def _read_assignment(fn, extnames):
@@ -916,9 +1167,13 @@ def use_cached_hardware():
 
 def run_fiber_assignment(tileid, targets_fn, output_dir, header, footprint_fn, sky_fn,
                          scnd_fn=None, too_fn=None, overwrite=False, fiberassign_dir=None,
-                         targets=None, survey='main'):
+                         targets=None, survey='main', in_memory=False):
     """
     Run fiberassign for one tile, in process.
+
+    With ``in_memory``, nothing is written: fiberassign's steps are run up to the assignment (:func:`_run_assign_in_memory`)
+    and the tile's assignment is returned as a table (:func:`make_alt_assignment_table`) instead of a path; not for a legacy
+    (SV) tile, assigned in another interpreter.
 
     This is what ``fba_run`` does, with the arguments the real survey used for this tile.
     An existing assignment is kept unless ``overwrite``; a leftover ``.tmp`` file from an interrupted
@@ -981,7 +1236,9 @@ def run_fiber_assignment(tileid, targets_fn, output_dir, header, footprint_fn, s
     from fiberassign.scripts.assign import parse_assign, run_assign_full
 
     fn = get_alt_fiberassign_fn(output_dir, tileid)
-    if Path(fn).is_file() and not overwrite:
+    if in_memory and is_legacy(header):
+        raise ValueError('tile {:d} is reassigned in a separate process, which writes its assignment; not in memory'.format(tileid))
+    if Path(fn).is_file() and not overwrite and not in_memory:
         logger.info('Assignment {} already exists, not redoing it.'.format(fn))
         return fn
     # Fiberassign leaves a temporary file behind when a run is interrupted, and then refuses
@@ -1005,7 +1262,7 @@ def run_fiber_assignment(tileid, targets_fn, output_dir, header, footprint_fn, s
                                                                      MIN_FIBERASSIGN_VERSION))
 
     rundate = header['RUNDATE']
-    utils.mkdir(output_dir)
+    if not in_memory: utils.mkdir(output_dir)
     optlist = ['--targets', targets_fn]
     if scnd_fn is not None: optlist.append(scnd_fn)
     if too_fn is not None: optlist.append(too_fn)
@@ -1038,11 +1295,14 @@ def run_fiber_assignment(tileid, targets_fn, output_dir, header, footprint_fn, s
     optlist = [str(option) for option in optlist]
     args = parse_assign(optlist=optlist)
     use_cached_hardware()
+    runner = (lambda args: _run_assign_in_memory(args, tileid)) if in_memory else run_assign_full
     if targets is None:
-        run_assign_full(args)
+        result = runner(args)
     else:
         with targets_in_memory(targets, targets_fn, survey=survey):
-            run_assign_full(args)
+            result = runner(args)
+    if in_memory:
+        return result
     if not Path(fn).is_file():
         raise ValueError('fiberassign did not write {}'.format(fn))
     return fn
@@ -1050,12 +1310,18 @@ def run_fiber_assignment(tileid, targets_fn, output_dir, header, footprint_fn, s
 
 def do_fiber_assignment(altmtl_dir, tileid, survey='main', obscon='dark', overwrite=False,
                         fiberassign_dir=None, fiberassign_input_dir=None, state=None,
-                        tmp_dir=None, load_targets='file', tile_subpriority=None):
+                        tmp_dir=None, load_targets='file', tile_subpriority=None, store=None,
+                        in_memory=False, return_assignment=False):
     """
-    Carry out one ``fa`` action: assign a tile and record the fiber map.
+    Carry out one ``fa`` action: assign a tile and return its fiber map.
 
-    The assignment goes to :func:`get_fa_dir` of the date the real survey assigned the tile, with its fiber
-    map next to it; an existing fiber map is read back rather than redone, unless ``overwrite``. The
+    With ``in_memory`` (``run_realization`` ``assignments='memory'``), the assignment is not written: it is returned with the
+    fiber map (``return_assignment``) for the caller to keep in ``store`` (:class:`AssignmentStore`), from which a later call takes
+    it back (unless ``overwrite``); a legacy (SV) tile is assigned to its file as usual, then read into the table returned.
+
+    The assignment goes to :func:`get_fa_dir` of the date the real survey assigned the tile; an existing
+    one is read back rather than redone, unless ``overwrite``. The fiber map is not written: it is made
+    from the real and the alternative assignments each time, which costs a read of the latter. The
     target file handed to fiberassign is removed once the assignment is done.
 
     Parameters
@@ -1073,7 +1339,7 @@ def do_fiber_assignment(altmtl_dir, tileid, survey='main', obscon='dark', overwr
         Observing conditions.
 
     overwrite : bool, default=False
-        Whether to redo an assignment and a fiber map that already exist.
+        Whether to redo an assignment that already exists.
 
     fiberassign_dir : str, default=None
         Directory of the real fiberassign files.
@@ -1113,10 +1379,17 @@ def do_fiber_assignment(altmtl_dir, tileid, survey='main', obscon='dark', overwr
     fadate = ''.join(str(header['RUNDATE']).split('T')[0].split('-'))
     fa_dir = get_fa_dir(altmtl_dir, fadate, survey=survey)
 
-    fiber_map_fn = get_fiber_map_fn(fa_dir, tileid)
-    if Path(fiber_map_fn).is_file() and not overwrite:
-        logger.info('Fiber map {} already exists, reusing it.'.format(fiber_map_fn))
-        return FiberMap.read(fiber_map_fn)
+    def returned(fiber_map, table=None):
+        return (fiber_map, table) if return_assignment else fiber_map
+
+    if store is not None and tileid in store and not overwrite:
+        return returned(make_fiber_map(real_assignment, store.get(tileid)))
+    alt_fn = get_alt_fiberassign_fn(fa_dir, tileid)
+    if Path(alt_fn).is_file() and not overwrite:
+        logger.info('Assignment {} already exists, reusing it.'.format(alt_fn))
+        table = read_alt_assignment_table(alt_fn) if in_memory else None
+        return returned(make_fiber_map(real_assignment, read_alt_assignment(fa_dir, tileid)), table)
+    in_memory = in_memory and not is_legacy(header)
 
     input_dir = utils.get_fiberassign_input_dir(tileid, survey=survey,
                                                 fiberassign_input_dir=fiberassign_input_dir)
@@ -1146,9 +1419,9 @@ def do_fiber_assignment(altmtl_dir, tileid, survey='main', obscon='dark', overwr
     targets_fn = Path(targets_dir) / '{}-targ.fits'.format(ts)
     ledger_dir = None if state is not None else get_ledger_dir(altmtl_dir, survey=survey, obscon=obscon)
     # A legacy tile is assigned in another interpreter, which can only be handed a file.
-    in_memory = load_targets == 'memory' and not is_legacy(header)
+    load_in_memory = load_targets == 'memory' and not is_legacy(header)
     try:
-        if in_memory:
+        if load_in_memory:
             array = read_alt_targets(tileid, ledger_dir, footprint_fn, state=state,
                                      tile_subpriority=tile_subpriority)
             ntargets = len(array)
@@ -1158,15 +1431,20 @@ def do_fiber_assignment(altmtl_dir, tileid, survey='main', obscon='dark', overwr
                                          tile_subpriority=tile_subpriority)
         logger.debug('Tile {:d}: {:d} alternative targets in footprint.'.format(tileid, ntargets))
 
-        run_fiber_assignment(tileid, targets_fn, fa_dir, header, footprint_fn, sky_fn,
-                             scnd_fn=scnd_fn, too_fn=too_fn, overwrite=overwrite,
-                             fiberassign_dir=fiberassign_dir, targets=array, survey=survey)
+        result = run_fiber_assignment(tileid, targets_fn, fa_dir, header, footprint_fn, sky_fn,
+                                      scnd_fn=scnd_fn, too_fn=too_fn, overwrite=overwrite,
+                                      fiberassign_dir=fiberassign_dir, targets=array, survey=survey,
+                                      in_memory=in_memory)
     finally:
-        if not in_memory and targets_dir is not fa_dir and Path(targets_fn).is_file():
+        if not load_in_memory and targets_dir is not fa_dir and Path(targets_fn).is_file():
             os.remove(targets_fn)
 
-    fiber_map = make_fiber_map(real_assignment, read_alt_assignment(fa_dir, tileid))
-    fiber_map.write(fiber_map_fn)
+    if in_memory:
+        table = result
+        fiber_map = make_fiber_map(real_assignment, table)
+    else:
+        table = read_alt_assignment_table(alt_fn) if return_assignment else None
+        fiber_map = make_fiber_map(real_assignment, read_alt_assignment(fa_dir, tileid))
     logger.info('Tile {:d}: mapped {:d} fibers, {:d} of them to a different target.'.format(
         tileid, len(fiber_map), int((fiber_map.real_targetid != fiber_map.alt_targetid).sum())))
-    return fiber_map
+    return returned(fiber_map, table)

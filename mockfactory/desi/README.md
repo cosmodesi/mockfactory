@@ -23,8 +23,9 @@ starts from: one row per target, carrying `targets.TARGET_COLUMNS` plus the mock
 **`altmtl`** replays the real survey against that catalog: the same tiles on the same dates,
 with the same sky, focal plane state, hour angles and run dates, but the mock's targets. Which
 target wins a fiber then differs, and that is what a clustering measurement has to correct for.
-One realization lands as `fba-<tileid>.fits` and `famap-<tileid>.npy` per tile, the tile id zero
-padded to six digits. Those are fiberassign's own FITS, not the HDF5 the catalogs use.
+One realization lands as `fba-<tileid>.fits` per tile, the tile id zero padded to six digits,
+fiberassign's own FITS, merged afterwards into one HDF5 table of what the catalogs read
+(`merge_alt_assignments`); or, with `assignments='memory'`, as that table directly.
 
 **`altmtl.pota`** asks a different question and does not depend on the ledgers at all: for every
 tile, which targets each fiber *could* have reached, and which of those only by colliding with
@@ -74,8 +75,7 @@ All per mock, one bright mock of about 17.4 million targets.
 | `lsscat` | 58 GB of randoms, the potential assignments, every `fba` file, the spectroscopic table | 24 GB | 17 |
 
 Target catalogs are written three times, 7.3 GB unmasked, 4.0 GB masked and 2.9 GB cut to the
-tiles. The `altmtl` output is 5171 `fba` files of about 3 MB each, and as many `famap` files of
-about 66 KB. `lsscat` reads one legacy survey
+tiles. The `altmtl` output is 5171 `fba` files of about 3 MB each. `lsscat` reads one legacy survey
 random file per random at 14.5 GB, four of them here against production's eighteen, and its
 output is quoted at those four.
 

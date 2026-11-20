@@ -78,6 +78,38 @@ def set_column(table, name, value, dtype=None):
     return table
 
 
+def write_h5_table(group, table, dataset_options=None):
+    """
+    Write the columns of ``table`` to the :mod:`h5py` file or group ``group``, a dataset each, dtypes kept exactly.
+
+    A unicode column, which HDF5 cannot store, is written as UTF-8 bytes and flagged (attribute ``unicode``), so that
+    :func:`read_h5_table` gives it back as unicode; the column order is kept in the group's ``colnames`` attribute.
+    ``dataset_options``, if given, returns the ``create_dataset`` options (chunks, compression) of a column array.
+    """
+    table = as_table(table)
+    for name in table.colnames:
+        value = np.asarray(table[name])
+        if value.dtype.kind == 'U':
+            value = np.char.encode(value, 'utf-8')
+            group.create_dataset(name, data=value, **(dataset_options(value) if dataset_options else {})).attrs['unicode'] = True
+        else:
+            group.create_dataset(name, data=value, **(dataset_options(value) if dataset_options else {}))
+    group.attrs['colnames'] = list(table.colnames)
+
+
+def read_h5_table(group):
+    """Return the table :func:`write_h5_table` wrote to the :mod:`h5py` file or group ``group``."""
+    columns = {}
+    for name in group.attrs['colnames']:
+        name = name.decode() if isinstance(name, bytes) else str(name)
+        dataset = group[name]
+        value = dataset[...]
+        if dataset.attrs.get('unicode', False):
+            value = np.char.decode(value, 'utf-8')
+        columns[name] = value
+    return Table(columns, copy=False)
+
+
 def encode_keys(*keys):
     """
     Turn several key columns into one integer label per distinct combination.

@@ -48,6 +48,8 @@ ALLSKY_RANDOMS_FN = '/dvs_ro/cfs/cdirs/desi/survey/catalogs/Y1/LSS/iron/LSScats/
 SYSNET_TRAIN_FLAGS = ['-ax', 'all', '--model', 'dnnp', '--loss', 'pnll', '--eta_min', '0.00001', '-k']
 SYSNET_REGION_FLAGS = {'N': ['-lr', '0.009', '-bs', '256', '--nn_structure', '3', '10', '-ne', '100', '-nc', '5'],
                        'S': ['-lr', '0.007', '-bs', '1024', '--nn_structure', '4', '20', '-ne', '100', '-nc', '5']}
+#: What SYSNet writes that :func:`run_sysnet` removes once the weights are read: torch checkpoints (pickles), numpy files.
+SYSNET_DISCARDED_SUFFIXES = ('.tar', '.pth', '.pt', '.npz', '.npy', '.pkl')
 
 
 def read_allsky_randoms(region, fn=ALLSKY_RANDOMS_FN):
@@ -140,7 +142,8 @@ def run_sysnet(table, output_dir, region, flags=None, mpicomm=None):
     """
     Train SYSNet on ``table`` (:func:`prepare_sysnet_table`) and return the fitted pixels and their predictions.
 
-    The input table, the trained models and 'nn-weights.fits' are written to ``output_dir``. With ``mpicomm`` of more than
+    The input table, 'nn-weights.fits' and the training plots are left in ``output_dir``; the model checkpoints and the
+    training metrics SYSNet writes there (:data:`SYSNET_DISCARDED_SUFFIXES`) are removed once the weights are read. With ``mpicomm`` of more than
     one rank, the 25 fold-and-chain trainings are spread over the ranks (``SYSNetMPI``, which works on the world
     communicator), as the survey pipeline runs it with ``srun -n 25``; otherwise they run one after the other, with the same
     seeds and the same result.
@@ -169,6 +172,12 @@ def run_sysnet(table, output_dir, region, flags=None, mpicomm=None):
         SYSNet(config).run()
     if mpicomm is not None: mpicomm.Barrier()
     weights = fitsio.read(str(output_dir / 'nn-weights.fits'))
+    if mpicomm is not None: mpicomm.Barrier()
+    if rank == 0:
+        # SYSNet saves its best model of each training as a torch checkpoint (a pickle) and reads it back to predict, and its
+        # training metrics as numpy archives: what it needed is in 'nn-weights.fits', so no numpy or pickle file is left
+        for fn in sorted(output_dir.rglob('*')):
+            if fn.is_file() and fn.suffix in SYSNET_DISCARDED_SUFFIXES: fn.unlink()
     return np.asarray(weights['hpix']), np.asarray(weights['weight'], dtype='f8').reshape(len(weights), -1)
 
 

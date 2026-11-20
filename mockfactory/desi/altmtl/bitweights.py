@@ -95,25 +95,35 @@ def _read_observed(altmtl_dir, healpixels, survey='main', obscon='dark', good_ti
     ledger = ledger[np.argsort(ledger['TARGETID'])]
     observed = ledger['NUMOBS'] > 0.5
     if good_tilelocid is not None:
-        observed &= np.isin(_get_tilelocid(altmtl_dir, ledger, survey=survey), good_tilelocid)
+        observed &= np.isin(_get_tilelocid(altmtl_dir, ledger, survey=survey, obscon=obscon), good_tilelocid)
     return ledger['TARGETID'], observed
 
 
-def _get_tilelocid(altmtl_dir, ledger, survey='main'):
-    """Return, for each ledger entry, the tile-location it was observed at, or -1."""
-    import glob
+def _get_tilelocid(altmtl_dir, ledger, survey='main', obscon='dark'):
+    """Return, for each ledger entry, the tile-location it was observed at, or -1: from the merged assignments if there, else the per-tile files."""
     import fitsio
-    from .assignment import get_fa_dir
+    from .assignment import get_fa_dir, get_merged_alt_assignments_fn, read_merged_alt_assignments
 
+    merged = None
+    merged_fn = get_merged_alt_assignments_fn(altmtl_dir, survey=survey, obscon=obscon)
+    if merged_fn.is_file():
+        merged = read_merged_alt_assignments(merged_fn)  # the tiles in increasing TILEID, each contiguous
+        merged_tileid = merged['TILEID'].value
     tilelocid = np.full(len(ledger), -1, dtype='i8')
     ztileid = ledger['ZTILEID']
     for tileid in np.unique(ztileid[ztileid != -1]):
-        fns = sorted(Path(get_fa_dir(altmtl_dir, '*', survey=survey)).parent.glob(
-            '*/fba-{}.fits'.format(utils.tile_string(tileid))))
-        if not fns:
-            raise ValueError('no alternative assignment found for tile {:d} under {}'.format(
-                tileid, altmtl_dir))
-        assignment = fitsio.read(fns[0], ext='FASSIGN', columns=['TARGETID', 'LOCATION'])
+        if merged is not None:
+            start, stop = np.searchsorted(merged_tileid, tileid, side='left'), np.searchsorted(merged_tileid, tileid, side='right')
+            if start == stop:
+                raise ValueError('no alternative assignment for tile {:d} in {}'.format(tileid, merged_fn))
+            assignment = {name: merged[name].value[start:stop] for name in ['TARGETID', 'LOCATION']}
+        else:
+            fns = sorted(Path(get_fa_dir(altmtl_dir, '*', survey=survey)).parent.glob(
+                '*/fba-{}.fits'.format(utils.tile_string(tileid))))
+            if not fns:
+                raise ValueError('no alternative assignment found for tile {:d} under {}'.format(
+                    tileid, altmtl_dir))
+            assignment = fitsio.read(fns[0], ext='FASSIGN', columns=['TARGETID', 'LOCATION'])
         mask = ztileid == tileid
         index = _match_to(assignment['TARGETID'], ledger['TARGETID'][mask])
         found = index >= 0
