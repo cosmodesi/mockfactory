@@ -379,7 +379,7 @@ def run_lsscat(args):
                    good_tilelocid=good_tilelocid, hpmaps=None,
                    bits=list(args.bits), columns=('TRUEZ',), name=args.name or args.tracer,
                    numproc=args.numproc, numproc_randoms=args.numproc_randoms,
-                   output_dir=Path(args.output_dir) / 'mock{:d}'.format(imock), keep=False)
+                   output_dir=Path(args.output_dir) / 'mock{:d}'.format(imock), keep=False, fracz_mode=args.fracz_mode)
         logger.info('mock {:d}: clustering catalogs written.'.format(imock))
 
 
@@ -483,6 +483,8 @@ def main(args=None):
                              'four compressed reads a brick instead of one shard a prefix')
     parser.add_argument('--nrandom', type=int, default=4,
                         help='random catalogs the clustering catalogs are paired with')
+    parser.add_argument('--fracz-mode', default='ran', choices=['ran', 'smooth'],
+                        help='how FRACZ_TILELOCID shares the unassigned targets among fiber locations (see lsscat.full.make_full_data)')
     parser.add_argument('--hpmap-dir', default=HPMAP_DIR,
                         help='observing condition maps the imaging weights are fitted against')
     parser.add_argument('--seed', type=int, default=42)

@@ -42,7 +42,7 @@ for.
 import hdf5plugin  # noqa: F401
 
 from .utils import (as_table, get_photsys, get_galactic_cap, join_left, last_of_each,
-                    group_fraction)
+                    group_fraction, split_location_fraction)
 from .combine import (read_dupran_rows, select_dupran_randoms, dupran_bad_tilelocid, potential_data)
 from .combine import (read_assignments, combine_data, count_tiles, combine_randoms, read_dupran_randoms, read_good_tilelocid,
                       mask_bad_petal_night_targetid, read_bad_petal_night_random_targetid,

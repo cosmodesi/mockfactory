@@ -226,7 +226,7 @@ def _finish_random(i, array):
 
 
 def make_vetoed_full_data(data, assignments, tracer, notqso=False, targets=None, good_tilelocid=None,
-                          hpmaps=None, bits=None, custom_masks=None, mask_targetid=None):
+                          hpmaps=None, bits=None, custom_masks=None, mask_targetid=None, fracz_mode='ran'):
     """
     Return the full data catalog with every veto applied, what the survey pipeline writes as ``{tracer}_full_HPmapcut.dat``. It
     depends on nothing drawn at random, so it is the same catalog the clustering catalogs of a mock were cut from.
@@ -237,7 +237,7 @@ def make_vetoed_full_data(data, assignments, tracer, notqso=False, targets=None,
         Combined potential assignments (see :func:`~mockfactory.desi.lsscat.full.make_full_data`), or a function returning them,
         called here so that they can be dropped once the full catalog is built, or an object with ``narrow()`` and ``wide(rows)``
         (:func:`~mockfactory.desi.lsscat.combine.potential_data`).
-    assignments, tracer, notqso, targets, good_tilelocid, hpmaps, bits, custom_masks, mask_targetid
+    assignments, tracer, notqso, targets, good_tilelocid, hpmaps, bits, custom_masks, mask_targetid, fracz_mode
         See :func:`run_tracer`.
 
     Returns
@@ -256,7 +256,7 @@ def make_vetoed_full_data(data, assignments, tracer, notqso=False, targets=None,
     if callable(data) and not hasattr(data, 'narrow'):
         data = data()
     full = make_full_data(data, assignments, tracer, targets=targets, notqso=notqso,
-                          good_tilelocid=good_tilelocid)
+                          good_tilelocid=good_tilelocid, fracz_mode=fracz_mode)
     # The combined potential assignments have done their work, and they are the largest thing
     # here: seven gigabytes against the four the full catalog keeps. Dropped before the random
     # workers fork, so that they do not inherit it either.
@@ -346,7 +346,7 @@ def run_tracer(data, randoms, assignments, tracer, notqso=False, targets=None,
                numproc=1,
                numproc_randoms=None,
                keep=True, bits=None, custom_masks=None, write_full=False, full_randoms=False,
-               mask_targetid=None, mask_random_targetid=None, write_all_randoms=True, defer_randoms=None):
+               mask_targetid=None, mask_random_targetid=None, write_all_randoms=True, defer_randoms=None, fracz_mode='ran'):
     """
     Run every stage for one tracer, and return its clustering catalogs.
 
@@ -461,6 +461,9 @@ def run_tracer(data, randoms, assignments, tracer, notqso=False, targets=None,
         :func:`~mockfactory.desi.lsscat.combine.mask_bad_petal_night_targetid` gives them for the
         bad petal nights; ``data`` cannot give them, having lost the locations outside
         ``good_tilelocid``.
+    fracz_mode : str, default='ran'
+        How ``FRACZ_TILELOCID`` shares the unassigned targets among fiber locations: ``'ran'`` or ``'smooth'``, see
+        :func:`~mockfactory.desi.lsscat.full.make_full_data`.
     mask_random_targetid : list, default=None
         The same mask on the randoms, one array of random ``TARGETID`` per random catalog, from
         the survey's raw ``rancomb_{i}{program}wdupspec_zdone`` rows of the same index (the
@@ -501,7 +504,7 @@ def run_tracer(data, randoms, assignments, tracer, notqso=False, targets=None,
     # full catalog is built: an array passed in stays alive in the caller's frame for the whole run.
     full = make_vetoed_full_data(data, assignments, tracer, notqso=notqso, targets=targets,
                                  good_tilelocid=good_tilelocid, hpmaps=hpmaps, bits=bits,
-                                 custom_masks=custom_masks, mask_targetid=mask_targetid)
+                                 custom_masks=custom_masks, mask_targetid=mask_targetid, fracz_mode=fracz_mode)
     # the target catalog (or the function reading it) has done its work: not held through the randoms
     targets = None
     del data

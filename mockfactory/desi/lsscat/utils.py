@@ -54,6 +54,53 @@ def group_fraction(key, weights):
                        minlength=len(counts))[dense] / counts[dense]
 
 
+def split_location_fraction(targetid, tilelocid, retained_targetid, retained_tilelocid, retained_assigned):
+    """
+    Return, for each retained target, the completeness of its fiber location when each unassigned target is shared among all the
+    locations it reaches, rather than charged to one.
+
+    ``group_fraction(retained_tilelocid, retained_assigned)`` charges an unassigned target to the location of its retained row, picked
+    by a tie-break among equally good ones; when the target assigned there was retained at another location, its weight is lost. Here
+    each retained assigned target counts one at its own location, and each retained unassigned target counts one split equally over
+    the distinct locations, among its rows (``targetid``, ``tilelocid``), that hold a retained assignment. The completeness of a location
+    is its assigned count over that total, and zero where no retained target was assigned. Summed over the assigned targets, one over it
+    counts every target that reaches a retained assignment exactly once.
+
+    This is the survey pipeline's ``fracz_mode='smooth'`` (``LSS.claude_tools.fractional_tileloc_fraction_new``). It reproduces the
+    DA2 loa-v1 test ELG_LOPnotqso catalog bit for bit: no (target, location) pair repeats there, which is the only case where the
+    two would differ.
+
+    Parameters
+    ----------
+    targetid, tilelocid : array
+        Rows before the cut to one per target: those a target could have been observed at (usable, or assigned).
+    retained_targetid, retained_tilelocid, retained_assigned : array
+        The row kept for each target, and whether the target was assigned there.
+
+    Returns
+    -------
+    fraction : array
+        Completeness of each retained target's location.
+    """
+    targetid, tilelocid = np.asarray(targetid), np.asarray(tilelocid)
+    retained_tilelocid, retained_assigned = np.asarray(retained_tilelocid), np.asarray(retained_assigned, dtype='?')
+    locations, nassigned = np.unique(retained_tilelocid[retained_assigned], return_counts=True)
+    toret = np.zeros(len(retained_tilelocid), dtype='f8')
+    if not len(locations):
+        return toret
+    # The rows of the unassigned retained targets at a location holding an assignment, each (target, location) pair once, in the order
+    # of the input (the order the unassigned counts are summed in).
+    select = np.flatnonzero(np.isin(tilelocid, locations) & np.isin(targetid, np.asarray(retained_targetid)[~retained_assigned]))
+    _, first = np.unique(encode_keys(targetid[select], tilelocid[select]), return_index=True)
+    select = select[np.sort(first)]
+    _, inverse, nreach = np.unique(targetid[select], return_inverse=True, return_counts=True)
+    nunassigned = np.bincount(np.searchsorted(locations, tilelocid[select]), weights=1. / nreach[inverse], minlength=len(locations))
+    fraction = nassigned / (nassigned + nunassigned)
+    index = match(retained_tilelocid, locations)
+    toret[index >= 0] = fraction[index[index >= 0]]
+    return toret
+
+
 def get_photsys(ra, dec):
     """
     Return the photometric system, ``'N'`` for the BASS/MzLS imaging and ``'S'`` for DECaLS.

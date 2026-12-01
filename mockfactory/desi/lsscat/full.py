@@ -14,7 +14,7 @@ import numpy as np
 
 from astropy.table import Table
 
-from .utils import NULL, as_table, group_fraction, get_photsys, join_left, last_of_each, set_column
+from .utils import NULL, as_table, group_fraction, split_location_fraction, get_photsys, join_left, last_of_each, set_column
 
 
 logger = logging.getLogger('lsscat.full')
@@ -78,7 +78,7 @@ def select_tracer(array, tracer, notqso=False, column=None):
 
 
 def make_full_data(data, assignments, tracer, tiles=None, targets=None, notqso=False,
-                   truez='RSDZ', good_tilelocid=None, completeness_tiles=True,
+                   truez='RSDZ', good_tilelocid=None, completeness_tiles=True, fracz_mode='ran',
                    truth=('RSDZ', 'TRUEZ', 'ZWARN', 'ZWARN_MTL')):
     """
     Return the full data catalog of one tracer.
@@ -117,12 +117,20 @@ def make_full_data(data, assignments, tracer, tiles=None, targets=None, notqso=F
     completeness_tiles : bool, default=True
         Whether to compute ``COMP_TILE``, the fraction observed among the targets sharing a
         set of tiles.
+    fracz_mode : str, default='ran'
+        How ``FRACZ_TILELOCID`` shares the unassigned targets among fiber locations, as the survey pipeline's ``mkfulldat``.
+        ``'ran'``: each one counts at the location of its kept row (:func:`~mockfactory.desi.lsscat.utils.group_fraction`).
+        ``'smooth'``: each one is split equally over the locations holding an assignment that it reaches
+        (:func:`~mockfactory.desi.lsscat.utils.split_location_fraction`), what LSS ``mkCat_main.py`` uses for the data since
+        2026-11-21.
     truth : tuple
         Columns that say what happened at the fiber rather than what the target is, and which
         ``targets`` must therefore not overwrite. They come from
         :func:`~mockfactory.desi.lsscat.combine.combine_data`, which leaves them
         :data:`~mockfactory.desi.lsscat.utils.NULL` wherever the fiber went to another target.
     """
+    if fracz_mode not in ('ran', 'smooth'):
+        raise ValueError('fracz_mode must be "ran" or "smooth", not {}'.format(fracz_mode))
     maxp = get_max_priority(tracer, notqso=notqso)
     assignments = as_table(assignments)
     # The priority the winning target had, at each location this tracer could have reached.
@@ -170,6 +178,12 @@ def make_full_data(data, assignments, tracer, tiles=None, targets=None, notqso=F
     if not two_passes: del data
     assigned_tilelocid = np.unique(toret['TILELOCID'][toret['LOCATION_ASSIGNED']])
     index = one_per_target(toret)
+    if fracz_mode == 'smooth':
+        # The locations each target could have been observed at, kept from every row before the cut to one per target (and before
+        # the second pass, which reads the kept rows only).
+        reach = toret['LOCATION_ASSIGNED'] | (toret['GOODHARDLOC'] & toret['GOODPRI'])
+        reach_targetid, reach_tilelocid = toret['TARGETID'].value[reach], toret['TILELOCID'].value[reach]
+        del reach
     if two_passes:
         # Which row each target keeps is settled on the few columns it depends on, over every row; then only the rows kept are read
         # whole and combined (the same row-wise functions, so the same values), and cut again, which keeps them all.
@@ -225,8 +239,13 @@ def make_full_data(data, assignments, tracer, tiles=None, targets=None, notqso=F
         set_column(toret, 'COMP_TILE', 1., dtype='f8')
     # Of the targets of this tracer sharing a fiber location, the fraction that got observed;
     # one over it upweights a target for the ones it kept from being reached.
-    set_column(toret, 'FRACZ_TILELOCID', group_fraction(toret['TILELOCID'],
-                                                        toret['LOCATION_ASSIGNED']), dtype='f8')
+    if fracz_mode == 'smooth':
+        fracz = split_location_fraction(reach_targetid, reach_tilelocid, toret['TARGETID'], toret['TILELOCID'],
+                                        toret['LOCATION_ASSIGNED'])
+        del reach_targetid, reach_tilelocid
+    else:
+        fracz = group_fraction(toret['TILELOCID'], toret['LOCATION_ASSIGNED'])
+    set_column(toret, 'FRACZ_TILELOCID', fracz, dtype='f8')
     set_column(toret, 'PHOTSYS', get_photsys(toret['RA'], toret['DEC']), dtype='U1')
     return toret
 
