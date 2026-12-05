@@ -182,12 +182,13 @@ def _one_tile(args):
     tile, header = args
     return np.array(compute_potential_assignments_one_tile(
         tile, _context['targets'], _context['columns'], _context['hardware_cache'], header,
-        _context['tile_temp_dir'], collisions=_context['collisions'], tree=_context['tree']))
+        _context['tile_temp_dir'], collisions=_context['collisions'], tree=_context['tree'],
+        fba_use_fabs=_context['fba_use_fabs']))
 
 
 def compute_potential_assignments_one_tile(tile, targets, columns, hardware_cache,
                                            header, tile_temp_dir, collisions=True,
-                                           survey='main', tree=None):
+                                           survey='main', tree=None, fba_use_fabs=None):
     """
     Return the potential assignments of one tile, as a structured array.
 
@@ -216,6 +217,11 @@ def compute_potential_assignments_one_tile(tile, targets, columns, hardware_cach
     collisions : bool, default=True
         Whether to flag target-fiber pairs that can only be reached through a collision.
 
+    fba_use_fabs : int, default=None
+        fiberassign's ``FIBERASSIGN_USE_FABS``, which sets the inner keep-out radius of a positioner: 0 the integer ``abs`` of the
+        difference of its arm lengths (zero for nearly all of them), as the survey ran before 2025-05-12, 1 the float one. ``None``:
+        from the tile's run date (fiberassign.utils.get_fba_use_fabs), as fiberassign's own assignment sets it.
+
     Returns
     -------
     potential : astropy.table.Table
@@ -230,6 +236,12 @@ def compute_potential_assignments_one_tile(tile, targets, columns, hardware_cach
 
     tileid = int(tile['TILEID'])
     utils.mkdir(tile_temp_dir)
+    if fba_use_fabs is None:
+        from fiberassign.utils import get_fba_use_fabs
+        fba_use_fabs = get_fba_use_fabs(header['RUNDATE'])
+    # Read by the positioner reach test at each call. fiberassign's assignment sets it from the run date (parse_assign); loading
+    # the hardware directly, as here, does not, and left unset it means 1, whatever the run date.
+    os.environ['FIBERASSIGN_USE_FABS'] = str(int(fba_use_fabs))
 
     tile_targets = _add_assignment_columns(get_targets_in_tile(targets, tile, tree=tree))
     # As a plain structured array: writing it to FITS and reading it back used to do this
@@ -419,7 +431,7 @@ def read_potential_assignments(fn, columns=None, rows=None):
 
 def compute_potential_assignments(targets_fn, output_fn, tiles_fn, program='DARK', numproc=1,
                                   collisions=True, output_dir=None, tile_temp_dir=None,
-                                  fiberassign_dir=None, columns=None):
+                                  fiberassign_dir=None, columns=None, fba_use_fabs=None):
     """
     Compute the potential assignments of a whole survey, and write them to ``output_fn``.
 
@@ -456,6 +468,11 @@ def compute_potential_assignments(targets_fn, output_fn, tiles_fn, program='DARK
         The target columns carried into every potential assignment (TARGETID always). ``None``: for an HDF5 ``output_fn``, those the
         catalogs read on every row (:data:`LSSCAT_COLUMNS`; 65 bytes a row instead of 163 for a dark mock), the others joined from
         the target catalog once there is a row per target; for a FITS one, all of them.
+
+    fba_use_fabs : int, default=None
+        fiberassign's ``FIBERASSIGN_USE_FABS`` (:func:`compute_potential_assignments_one_tile`); ``None``: from each tile's run date.
+        1 reproduces the potential assignments of the official DR2 AbacusHF_DR2v2 mocks (LSS getpotaDA2_mock.py, run with it
+        unset), whose randoms (LSS getpotaDA2_ran.py, 2024) used 0.
 
     Returns
     -------
@@ -497,7 +514,7 @@ def compute_potential_assignments(targets_fn, output_fn, tiles_fn, program='DARK
     tree = build_target_tree(targets)
     logger.info('Built a tree over {:d} targets in {:.0f} s.'.format(len(targets), time.time() - start))
     _context.update(targets=targets, columns=columns, hardware_cache=hardware_cache,
-                    tile_temp_dir=tile_temp_dir, collisions=collisions, tree=tree)
+                    tile_temp_dir=tile_temp_dir, collisions=collisions, tree=tree, fba_use_fabs=fba_use_fabs)
 
     # The tiles are independent, and the focal plane cache is warmed above so every worker
     # inherits it rather than loading the hardware itself, which is not thread safe. The
