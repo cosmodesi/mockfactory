@@ -232,6 +232,18 @@ def compute_potential_assignments_one_tile(tile, targets, columns, hardware_cach
     utils.mkdir(tile_temp_dir)
 
     tile_targets = _add_assignment_columns(get_targets_in_tile(targets, tile, tree=tree))
+    # As a plain structured array: writing it to FITS and reading it back used to do this
+    # implicitly, and the join below carries whatever it is given into the output.
+    target_table = tile_targets[columns].as_array()
+    if len(target_table) == 0:
+        # fiberassign never returns on a tile without targets (a sparse catalog, or a tile at
+        # the edge of a patch): the empty table, with the columns and order of a full one.
+        potential = Table([np.zeros(0, dtype='i8')] * 3, names=['LOCATION', 'FIBER', 'TARGETID'])
+        for name in target_table.dtype.names:
+            if name != 'TARGETID': potential[name] = target_table[name]
+        if collisions: potential['COLLISION'] = np.zeros(0, dtype='?')
+        potential['TILEID'] = np.zeros(0, dtype='i8')
+        return potential
 
     footprint_fn = Path(tile_temp_dir) / '{:d}-tiles.fits'.format(tileid)
     if not Path(footprint_fn).is_file():
@@ -261,9 +273,6 @@ def compute_potential_assignments_one_tile(tile, targets, columns, hardware_cach
     # three passes over the same rows -- one to write it, one inside fiberassign, one here --
     # for something this function has already built in memory.
     load_target_table(tgs, tagalong, tile_targets, survey=survey)
-    # As a plain structured array: writing it to FITS and reading it back used to do this
-    # implicitly, and the join below carries whatever it is given into the output.
-    target_table = tile_targets[columns].as_array()
 
     targetid, x, y, xy_cs5 = targets_in_tiles(hardware, tgs, tiles, tagalong)
     targets_available = TargetsAvailable(hardware, tiles, targetid, x, y)
@@ -296,7 +305,8 @@ def compute_potential_assignments_one_tile(tile, targets, columns, hardware_cach
     potential = join(potential, Table(target_table), keys=['TARGETID'], join_type='left')
     if collisions:
         collided = assignment.check_avail_collisions(tileid)
-        keys = np.array(list(collided.keys())).transpose()
+        # (location, target) pairs; reshaped, as a tile can have none (a sparse catalog)
+        keys = np.array(list(collided.keys()), dtype='i8').reshape(-1, 2).transpose()
         locids = keys[1] * 10000 + keys[0]
         potential['COLLISION'] = np.isin(potential['TARGETID'] * 10000 + potential['LOCATION'], locids)
     potential['TILEID'] = tileid
