@@ -291,12 +291,16 @@ def mask_bad_petal_night_targetid(rows, program='dark', spec_fn=None, bad_petal_
 
     The rows must be the raw ones, the mock's potential assignments ``pota-{PROGRAM}``: the
     combined potential assignments of :func:`combine_data` have already lost the locations
-    outside ``good_tilelocid``, and with them every location the catalogs reject.
+    outside ``good_tilelocid``, and with them every location the catalogs reject. Rows with
+    ``COLLISION`` set are left out: a fiber that reaches a target only through a collision
+    could not have observed it, and the randoms' list is built from the collision-free rows of
+    ``rancomb``, so keeping them would mask more data than randoms.
 
     Parameters
     ----------
-    rows : array, str, Path
-        With ``TARGETID``, ``TILEID``, ``LOCATION``, or the path of a file holding them.
+    rows : array, dict, str, Path
+        With ``TARGETID``, ``TILEID``, ``LOCATION`` and, if the rows have them, ``COLLISION``;
+        or the path of a file holding them.
     program : str, default='dark'
         Observing program.
     spec_fn : str, Path, default=None
@@ -311,7 +315,10 @@ def mask_bad_petal_night_targetid(rows, program='dark', spec_fn=None, bad_petal_
     import fitsio
     if isinstance(rows, (str, Path)):
         from mockfactory.desi.altmtl.pota import read_potential_assignments
-        rows = read_potential_assignments(rows, columns=['TARGETID', 'TILEID', 'LOCATION'])
+        rows = read_potential_assignments(rows, columns=['TARGETID', 'TILEID', 'LOCATION', 'COLLISION'])
+    rows = Table(rows, copy=False) if isinstance(rows, dict) else as_table(rows)
+    if 'COLLISION' in rows.colnames:
+        rows = rows[rows['COLLISION'] == 0]
     if spec_fn is None:
         if program not in BAD_PETAL_NIGHT_TILELOCID_FN:
             raise ValueError('no list of bad petal night locations for program {}; give spec_fn'.format(program))
