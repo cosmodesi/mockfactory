@@ -78,6 +78,31 @@ def set_column(table, name, value, dtype=None):
     return table
 
 
+def encode_unicode(value):
+    """
+    Return the unicode array ``value`` as UTF-8 bytes, what :func:`np.char.encode` gives. ASCII text, every DESI string column, is cast
+    through a byte view, without the loop over the rows (11 s for the 30 million PHOTSYS of a clustering random, against 0.01 s).
+    """
+    value = np.asarray(value)
+    itemsize = value.dtype.itemsize // 4
+    if value.ndim and itemsize:
+        codes = np.ascontiguousarray(value).view(np.uint32)
+        if (codes < 128).all():
+            return codes.astype(np.uint8).view('S{:d}'.format(itemsize))
+    return np.char.encode(value, 'utf-8')
+
+
+def decode_unicode(value):
+    """Return the UTF-8 byte array ``value`` as unicode, what :func:`np.char.decode` gives, through a byte view for ASCII text."""
+    value = np.asarray(value)
+    itemsize = value.dtype.itemsize
+    if value.ndim and itemsize:
+        codes = np.ascontiguousarray(value).view(np.uint8)
+        if (codes < 128).all():
+            return codes.astype(np.uint32).view('U{:d}'.format(itemsize))
+    return np.char.decode(value, 'utf-8')
+
+
 def write_h5_table(group, table, dataset_options=None):
     """
     Write the columns of ``table`` to the :mod:`h5py` file or group ``group``, a dataset each, dtypes kept exactly.
@@ -90,7 +115,7 @@ def write_h5_table(group, table, dataset_options=None):
     for name in table.colnames:
         value = np.asarray(table[name])
         if value.dtype.kind == 'U':
-            value = np.char.encode(value, 'utf-8')
+            value = encode_unicode(value)
             group.create_dataset(name, data=value, **(dataset_options(value) if dataset_options else {})).attrs['unicode'] = True
         else:
             group.create_dataset(name, data=value, **(dataset_options(value) if dataset_options else {}))
@@ -105,7 +130,7 @@ def read_h5_table(group):
         dataset = group[name]
         value = dataset[...]
         if dataset.attrs.get('unicode', False):
-            value = np.char.decode(value, 'utf-8')
+            value = decode_unicode(value)
         columns[name] = value
     return Table(columns, copy=False)
 

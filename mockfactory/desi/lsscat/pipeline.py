@@ -73,7 +73,8 @@ def _write_h5_value(group, key, value):
     else:
         value = np.asarray(value)
         if value.dtype.kind == 'U':
-            dataset = group.create_dataset(key, data=np.char.encode(value, 'utf-8'))
+            from ..tables import encode_unicode
+            dataset = group.create_dataset(key, data=encode_unicode(value))
             dataset.attrs['unicode'] = True
         else:
             dataset = group.create_dataset(key, data=value)
@@ -82,7 +83,7 @@ def _write_h5_value(group, key, value):
 
 def _read_h5_value(item):
     """Return the value :func:`_write_h5_value` wrote to the :mod:`h5py` group or dataset ``item``."""
-    from ..tables import read_h5_table
+    from ..tables import read_h5_table, decode_unicode
     kind = item.attrs['kind']
 
     def as_str(value):
@@ -96,7 +97,7 @@ def _read_h5_value(item):
         return tuple(values) if kind == 'tuple' else values
     if kind == 'array':
         value = item[...]
-        return np.char.decode(value, 'utf-8') if item.attrs.get('unicode', False) else value
+        return decode_unicode(value) if item.attrs.get('unicode', False) else value
     value = item[()]
     if kind == 'str': return as_str(value)
     if kind == 'path': return Path(as_str(value))
@@ -163,8 +164,19 @@ def _make_clustering_randoms(i):
     Returns the whole catalog and its two galactic caps, or, when the parent asked for them to
     be written, only what the caller needs to know about them.
     """
+    import time
     context = _context
+    # seconds spent in each step, logged at the end, to see where the time of a random goes
+    timings, start = {}, time.time()
+
+    def lap(step):
+        nonlocal start
+        now = time.time()
+        timings[step] = now - start
+        start = now
+
     array = _get_random(context['randoms'], i)
+    lap('read')
     if not context['full_randoms']:
         imaging = read_random_imaging(i, tracer=context['tracer']) \
             if context['random_imaging'] is None else context['random_imaging'][i]
@@ -172,28 +184,42 @@ def _make_clustering_randoms(i):
         array = make_full_randoms(array, context['tracer'], notqso=context['notqso'],
                                   good_tilelocid=context['good_tilelocid'], imaging=imaging,
                                   tiles=tiles)
+        lap('full')
         array = apply_veto_randoms(array, context['maxp'], bits=context['bits'],
                                    maps_north=context['maps_north'],
                                    maps_south=context['maps_south'],
                                    custom_masks=context['custom_masks'])
+        lap('veto')
     if context['mask_random_targetid'] is not None:
         keep = ~np.isin(np.asarray(array['TARGETID']), context['mask_random_targetid'][i])
         logger.info('random {:d}: location mask removes {:d} of {:d}'.format(i, int((~keep).sum()), len(keep)))
         array = array[keep]
+        lap('mask')
     array = add_frac_tlobs(array, context['frac_tlobs'], missing=context['missing_frac_tlobs'],
                            data=context['full'])
+    lap('frac_tlobs')
     array = make_clustering_randoms(array, context['clustering'], seed=i,
                                     tracer=context['tracer'],
                                     completeness=context['completeness'])
+    lap('clustering')
     logger.info('random {:d}: {:d} clustering randoms'.format(i, len(array)))
 
+    def log_timings():
+        logger.info('random {:d} timings: {} (total {:.0f} s)'.format(
+            i, ', '.join('{} {:.1f} s'.format(step, seconds) for step, seconds in timings.items()), sum(timings.values())))
+
     if _context.get('caps', None) is None:
+        log_timings()
         return i, array, None
     array, split, writes = _finish_random(i, array)
+    lap('weights')
     if writes:
         write_catalogs(writes, numproc=1)
+        lap('write')
+        log_timings()
         # Written here, so the catalog never has to travel back to the parent.
         return i, None, None
+    log_timings()
     return i, array, split
 
 
@@ -709,6 +735,7 @@ def write_catalog(array, fn):
         File name; ``_clustering.`` in it marks a clustering catalog.
     """
     import h5py
+    from ..tables import encode_unicode
     array = as_table(array)
     dtypes = CLUSTERING_DTYPES if '_clustering.' in Path(fn).name else {}
     tmp_fn = str(fn) + '.tmp'
@@ -721,7 +748,7 @@ def write_catalog(array, fn):
             # fits file holds as well, PHOTSYS coming back from one as '1A', so a reader gets the
             # same thing either way.
             if column.dtype.kind == 'U':
-                column = column.astype('S{:d}'.format(column.dtype.itemsize // 4))
+                column = encode_unicode(column)
             group.create_dataset(name, data=column, **_dataset_options(column, fn))
     os.replace(tmp_fn, fn)
     logger.info('wrote {} ({:d} rows)'.format(fn, len(array)))
